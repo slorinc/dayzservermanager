@@ -1,12 +1,12 @@
 app:
   discord:
-    api-url: "https://discord.com/api/v9"
-    bot-token: "<discord_bot_token>"
-    channel-id: "<channel_id_to_update>"
+    api-url: ${DISCORD_API_URL:https://discord.com/api/v10}
+    bot-token: ${DISCORD_BOT_TOKEN}
+    channel-id: ${DISCORD_CHANNEL_ID}
   rcon:
-    host: "<server_ip>"
-    port: 2305
-    password: "<rcon_pass>"
+    host: ${RCON_HOST}
+    port: ${RCON_PORT:2305}
+    password: ${RCON_PASSWORD}
 
 logging:
   level:

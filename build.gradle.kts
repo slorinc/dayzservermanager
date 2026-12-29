@@ -1,18 +1,22 @@
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
-    id("org.springframework.boot") version "2.6.4"
-    id("io.spring.dependency-management") version "1.0.11.RELEASE"
-    id("com.adarshr.test-logger") version "3.2.0"
+    id("org.springframework.boot") version "4.2.1"
+    id("io.spring.dependency-management") version "1.1.7"
+    id("com.adarshr.test-logger") version "4.0.0"
 
-    kotlin("jvm") version "1.6.10"
-    kotlin("kapt") version "1.6.10"
-    kotlin("plugin.spring") version "1.6.10"
+    kotlin("jvm") version "2.5.0"
+    kotlin("kapt") version "2.5.0"
+    kotlin("plugin.spring") version "2.5.0"
 }
 
 group = "org.slorinc"
 version = "0.0.1-SNAPSHOT"
-java.sourceCompatibility = JavaVersion.VERSION_11
+java.sourceCompatibility = JavaVersion.VERSION_17
+extra["kotlin.version"] = "2.5.0"
+
+val openApiVersion = providers.gradleProperty("open.api.version").get()
 
 repositories {
     maven {
@@ -30,36 +34,30 @@ dependencies {
     kapt("org.springframework.boot:spring-boot-configuration-processor")
     annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
 
-    implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-webmvc")
+    implementation("org.springframework.boot:spring-boot-starter-restclient")
 
-    implementation("org.springframework.retry:spring-retry")
+    implementation("org.springframework.retry:spring-retry:2.0.13")
     implementation("org.springframework:spring-aspects")
-
-    implementation("com.squareup.okhttp3:okhttp:4.9.3")
 
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
     implementation("org.jetbrains.kotlin:kotlin-reflect")
-    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8")
 
-    implementation("org.springdoc:springdoc-openapi-ui:${properties["open.api.version"]}")
-    implementation("org.springdoc:springdoc-openapi-data-rest:${properties["open.api.version"]}")
-    implementation("org.springdoc:springdoc-openapi-kotlin:${properties["open.api.version"]}")
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$openApiVersion")
 
     implementation("org.springframework.boot:spring-boot-starter-log4j2")
-    implementation("org.apache.logging.log4j:log4j-api-kotlin:1.1.0")
-    implementation("org.apache.logging.log4j:log4j-api:${properties["log4j.version"]}")
-    implementation("org.apache.logging.log4j:log4j-core:${properties["log4j.version"]}")
-    implementation("com.lmax:disruptor:3.4.4")
+    implementation("org.apache.logging.log4j:log4j-api-kotlin:1.5.0")
+    implementation("com.lmax:disruptor:4.0.0")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
-    implementation("com.ninja-squad:springmockk:3.1.1")
+    testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
 
 }
 
 tasks.withType<KotlinCompile> {
-    kotlinOptions {
-        freeCompilerArgs = listOf("-Xjsr305=strict")
-        jvmTarget = "11"
+    compilerOptions {
+        freeCompilerArgs.add("-Xjsr305=strict")
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

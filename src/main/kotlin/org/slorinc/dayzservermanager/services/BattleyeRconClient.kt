@@ -1,7 +1,6 @@
 package org.slorinc.dayzservermanager.services
 
 import org.apache.logging.log4j.kotlin.Logging
-import org.apache.logging.log4j.util.Strings
 import org.slorinc.dayzservermanager.configurations.properties.RconProperties
 import org.springframework.boot.context.event.ApplicationReadyEvent
 import org.springframework.context.event.EventListener
@@ -12,280 +11,192 @@ import org.springframework.stereotype.Service
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.io.IOException
+import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.zip.CRC32
-
+import jakarta.annotation.PreDestroy
 
 @Service
 class BattleyeRconClient(
-    val rconProperties: RconProperties
+    private val rconProperties: RconProperties
 ) : Logging {
 
-    private final val socket = DatagramSocket()
-    private final val sequenceNumber = AtomicInteger(-1);
-    val address: InetAddress = InetAddress.getByName(rconProperties.host)
-    val crc = CRC32()
-    val packetBuffer: ByteBuffer = ByteBuffer.allocate(32768)!!
-    val receivePacketBuffer: ByteBuffer = ByteBuffer.allocate(32768)!!
-
-    val commandResponses: MutableMap<Int, ByteArray> = hashMapOf()
-    val messageResponses: MutableMap<Int, String> = hashMapOf()
-    var loginCommandResponse: ByteArray = byteArrayOf()
-    val retryTemplate: RetryTemplate = RetryTemplate.builder()
-        .exponentialBackoff(
-            250,
-            2.5,
-            5000
-        )
+    private val address = InetAddress.getByName(rconProperties.host)
+    private val socket = DatagramSocket().apply {
+        soTimeout = SOCKET_TIMEOUT_MILLIS
+        connect(address, rconProperties.port)
+    }
+    private val sequenceNumber = AtomicInteger(0)
+    private val commandResponses = ConcurrentHashMap<Int, ByteArray>()
+    private val pendingCommandResponses = ConcurrentHashMap.newKeySet<Int>()
+    private val messageResponses = ConcurrentHashMap<Int, String>()
+    private val loginResponseStatuses = LinkedBlockingQueue<Int>()
+    private val retryTemplate = RetryTemplate.builder()
+        .exponentialBackoff(250, 2.5, 5000)
         .maxAttempts(5)
         .retryOn(NoSuchElementException::class.java)
-        .build();
-
+        .build()
 
     @EventListener(ApplicationReadyEvent::class)
     fun onStartUp() {
-        login(rconProperties.password)
+        login()
     }
 
-    /**
-     * An empty 2-byte command packet (without actual command string) has to be sent every 45 seconds (or less)
-     * to keep the connection/login alive, if there are no other command packets being sent.
-     * If there are no command packets coming from the client for more than 45 seconds,
-     * it will be removed from BE RCon's list of authenticated clients and will no longer be able to issue any commands.
-     */
     @Scheduled(initialDelay = 40000, fixedDelay = 40000)
+    @Synchronized
     fun keepAlive() {
-        logger.debug("Sending Keep Alive command.")
+        logger.debug("Sending keep-alive command.")
         val keepAliveSeqNum = incrementAndGetSequenceNumber()
-        executeCommand(Strings.EMPTY, keepAliveSeqNum)
         try {
-            retryTemplate.execute(
-                RetryCallback<ByteArray, NoSuchElementException> {
-                    getCommandResponse(keepAliveSeqNum)
-                }
-            )
-        } catch (e: NoSuchElementException) {
-            logger.warn("Keep Alive call failed. Trying to reconnect.")
-            login(rconProperties.password)
-            return
+            executeCommandAndAwait("", keepAliveSeqNum)
+        } catch (e: RconUnavailableException) {
+            logger.warn("Keep-alive response timed out. Reconnecting.")
+            login()
         }
-        logger.debug("Keep Alive packet confirmed by server.")
     }
 
     @Scheduled(fixedDelay = 200)
     fun receivePacket() {
-        receivePacketBuffer.clear()
-        val receivedResponsePacket = DatagramPacket(receivePacketBuffer.array(), receivePacketBuffer.array().size)
+        if (socket.isClosed) return
 
-        logger.debug("Fetching packet...")
+        val buffer = ByteArray(MAX_PACKET_LENGTH)
+        val receivedPacket = DatagramPacket(buffer, buffer.size)
         try {
-            socket.receive(receivedResponsePacket)
+            socket.receive(receivedPacket)
         } catch (e: SocketTimeoutException) {
+            return
+        } catch (e: SocketException) {
+            if (socket.isClosed) return
+            throw e
+        }
+
+        if (receivedPacket.address != address || receivedPacket.port != rconProperties.port) {
+            logger.warn("Discarding RCON packet from an unexpected endpoint.")
             return
         }
 
-        val packedSeqNumber = receivedResponsePacket.data[8].toInt()
+        val packet = try {
+            RconPacketCodec.decode(receivedPacket.data, receivedPacket.length)
+        } catch (e: IllegalArgumentException) {
+            logger.warn("Discarding malformed RCON packet: ${e.message}")
+            return
+        }
 
-        if (receivedResponsePacket.data[7] == 0x02.toByte()) { // message
-            logger.debug("Message received.")
-            messageResponses[packedSeqNumber] =
-                String(
-                    receivedResponsePacket.data.copyOfRange(9, receivedResponsePacket.length),
-                    StandardCharsets.US_ASCII
-                )
-
-            logger.debug("Messages added with sequence number $packedSeqNumber and content  ${messageResponses[packedSeqNumber]}.")
-
-            acknowledgeMessage(packedSeqNumber)
-
-        } else if (receivedResponsePacket.data[7] == 0x01.toByte()) { // command response received
-            logger.debug("Command packet received")
-            commandResponses[packedSeqNumber] = receivedResponsePacket.data.copyOfRange(0, receivedResponsePacket.length)
-
-        } else if (receivedResponsePacket.data[7] == 0x00.toByte()) { // login response received
-            logger.debug("Login response received")
-            loginCommandResponse = receivedResponsePacket.data.copyOfRange(0, receivedResponsePacket.length)
-        } else {
-            logger.debug("Unexpected packet received")
+        when (packet.type) {
+            RconPacketType.LOGIN -> loginResponseStatuses.offer(packet.sequenceNumber)
+            RconPacketType.COMMAND -> {
+                if (pendingCommandResponses.contains(packet.sequenceNumber)) {
+                    commandResponses[packet.sequenceNumber] = packet.payload
+                } else {
+                    logger.debug("Ignoring unsolicited RCON command response.")
+                }
+            }
+            RconPacketType.MESSAGE -> {
+                val message = String(packet.payload, StandardCharsets.US_ASCII)
+                messageResponses[packet.sequenceNumber] = message
+                acknowledgeMessage(packet.sequenceNumber)
+            }
         }
     }
 
+    @Synchronized
     fun getPlayerCount(): Int {
         val seqNum = incrementAndGetSequenceNumber()
-        executeCommand("players", seqNum)
+        val payload = String(executeCommandAndAwait("players", seqNum), StandardCharsets.US_ASCII)
+        val match = PLAYER_COUNT_REGEX.find(payload)
+            ?: throw RconProtocolException("RCON response did not contain a player count")
+        val playerCount = match.groupValues[1].toIntOrNull()
+            ?: throw RconProtocolException("RCON returned an invalid player count")
 
-        val response: ByteArray = retryTemplate.execute(
-            RetryCallback<ByteArray, NoSuchElementException> {
-                getCommandResponse(seqNum)
-            }
-        )
-
-        val regex = "^\\((\\d+)".toRegex(RegexOption.MULTILINE)
-        val payload = String(
-            response.copyOfRange(9, response.size), StandardCharsets.US_ASCII
-        )
-        val matchResult = regex.find(payload)
-        val (playerCount) = matchResult!!.destructured
-        logger.trace("Player count command response received: $payload")
-        return Integer.parseInt(playerCount)
+        logger.trace("Player count response parsed: $playerCount")
+        return playerCount
     }
 
-    fun executeCommand(command: String, sequenceNumber: Int) {
-        val commandBuffer: ByteBuffer = ByteBuffer.allocate(
-            7 + // header
-                    1 + // sequence number
-                    1 + // Command command
-                    command.length // payload
-        )
-        commandBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        commandBuffer.put('B'.code.toByte()) // header starts
-        commandBuffer.put('E'.code.toByte())
-        commandBuffer.position(6) // skip checksum
-        commandBuffer.put(0xFF.toByte()) // header end
-        commandBuffer.put(0x01.toByte()) // command
-        commandBuffer.put(sequenceNumber.toByte()) // sequence number
+    @Synchronized
+    fun login() {
+        loginResponseStatuses.clear()
+        val loginPacket = RconPacketCodec.login(rconProperties.password)
+        logger.debug("Sending RCON login packet (${loginPacket.size} bytes).")
 
-        commandBuffer.put(command.toByteArray(StandardCharsets.US_ASCII)) // command (ASCII string without null-terminator)
-        crc.reset()
-        crc.update(commandBuffer.array(), 6, commandBuffer.position() - 6)
-        val commandChecksum = crc.value.toInt()
-        commandBuffer.putInt(2, commandChecksum)
-        commandBuffer.flip()
-        logger.debug("Command package prepared, sequenceNumber: $sequenceNumber, length: ${commandBuffer.array().size} body: ${String(commandBuffer.array(), StandardCharsets.US_ASCII)}")
-
-        val commandPacket = DatagramPacket(commandBuffer.array(), commandBuffer.array().size, address, rconProperties.port)
-        socket.send(commandPacket)
-        logger.debug("Command \"$command\" sent...")
-    }
-
-    fun acknowledgeMessage(sequenceNumber: Int) {
-        logger.debug("Sending acknowledgement for sequence number $sequenceNumber")
-        val commandBuffer: ByteBuffer = ByteBuffer.allocate(
-            7 + // header
-                    1 + // sequence number
-                    1 // command command
-        )
-        commandBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        commandBuffer.put('B'.code.toByte()) // header starts
-        commandBuffer.put('E'.code.toByte())
-        commandBuffer.position(6) // skip checksum
-        commandBuffer.put(0xFF.toByte()) // header end
-        commandBuffer.put(0x02.toByte()) // ack command
-        commandBuffer.put(sequenceNumber.toByte()) // sequence number
-
-        crc.reset()
-        crc.update(commandBuffer.array(), 6, commandBuffer.position() - 6)
-        val commandChecksum = crc.value.toInt()
-        commandBuffer.putInt(2, commandChecksum)
-        commandBuffer.flip()
-        logger.debug("Acknowledgement package prepared, sequenceNumber: $sequenceNumber, length: ${commandBuffer.array().size} body: ${String(commandBuffer.array(), StandardCharsets.US_ASCII)}")
-
-        val commandPacket = DatagramPacket(commandBuffer.array(), commandBuffer.array().size, address, rconProperties.port)
-        socket.send(commandPacket)
-        logger.debug("Acknowledgement is sent...")
-    }
-
-    final fun login(password: String) {
-        packetBuffer.clear()
-        packetBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        packetBuffer.put('B'.code.toByte()) // header starts
-        packetBuffer.put('E'.code.toByte())
-        packetBuffer.position(6) // skip checksum
-        packetBuffer.put(0xFF.toByte()) // header end
-        packetBuffer.put(0x00.toByte()) //login
-
-        packetBuffer.put(password.toByteArray(StandardCharsets.US_ASCII)) // password (ASCII string without null-terminator)
-
-        packetBuffer.putInt(2, calculateChecksum(packetBuffer.array(), 6, packetBuffer.position() - 6))
-        packetBuffer.flip()
-
-        val packet = DatagramPacket(packetBuffer.array(), packetBuffer.limit(), address, rconProperties.port)
-        logger.debug("Login package prepared, length: ${packetBuffer.limit()} body: ${String(packet.data.copyOfRange(0, packet.length))}")
-
-        socket.send(packet)
-        logger.debug("Login package sent.")
-
-        val response: ByteArray = retryTemplate.execute(
-            RetryCallback<ByteArray, NoSuchElementException> {
-                getLoginResponse()
-            }
-        )
-
-        val calculatedCRC = calculateChecksum(response, 6, response.size - 6)
-
-        val crcBytes = response.copyOfRange(2, 6)
-        crcBytes.reverse()
-        val receivedCRC = ByteBuffer.wrap(crcBytes).int
-
-        if (calculatedCRC != receivedCRC) {
-            logger.warn("CRC does not match.")
-        } else {
-            logger.debug("CRC correct.")
+        val status = try {
+            retryTemplate.execute(
+                RetryCallback<Int, NoSuchElementException> {
+                    sendPacket(loginPacket)
+                    loginResponseStatuses.poll()
+                        ?: throw NoSuchElementException("RCON login response has not arrived")
+                }
+            )
+        } catch (e: NoSuchElementException) {
+            throw RconUnavailableException("RCON login response timed out", e)
         }
 
-        if (response[8] == 0x01.toByte()) {
-            logger.debug("Successfully logged in")
+        if (status != LOGIN_SUCCESS) {
+            throw RconAuthenticationException()
         }
         sequenceNumber.set(0)
-        // login end
+        logger.info("RCON login successful.")
     }
 
-    private fun calculateChecksum(payload: ByteArray, payloadOffset: Int, payloadLength: Int): Int {
-        crc.reset()
-        crc.update(payload, payloadOffset, payloadLength)
-        return crc.value.toInt()
+    fun incrementAndGetSequenceNumber(): Int =
+        sequenceNumber.getAndUpdate { (it + 1) and SEQUENCE_NUMBER_MASK }
+
+    fun getMessageResponse(sequenceNumber: Int): String =
+        messageResponses.remove(sequenceNumber)
+            ?: throw NoSuchElementException("No RCON message response for sequence $sequenceNumber")
+
+    @PreDestroy
+    fun closeSocket() {
+        socket.close()
     }
 
-    fun incrementAndGetSequenceNumber(): Int {
-        val seqNumber = sequenceNumber.getAndIncrement()
-        if ( seqNumber == 0x0F) {
-            logger.debug("Sequence number limit reached, resetting to zero.")
-            sequenceNumber.set(0)
-        }
-        return seqNumber
+    private fun acknowledgeMessage(sequenceNumber: Int) {
+        val packet = RconPacketCodec.acknowledgement(sequenceNumber)
+        sendPacket(packet)
+        logger.debug("Acknowledged RCON message for sequence $sequenceNumber.")
     }
 
-    fun getCommandResponse(sequenceNumber: Int): ByteArray? {
-        logger.debug("Getting command response for $sequenceNumber.")
-        if (commandResponses.contains(sequenceNumber)) {
-            val responseBytes = commandResponses[sequenceNumber]
+    private fun executeCommandAndAwait(command: String, sequenceNumber: Int): ByteArray {
+        commandResponses.remove(sequenceNumber)
+        pendingCommandResponses.add(sequenceNumber)
+        return try {
+            awaitCommandResponse(sequenceNumber, RconPacketCodec.command(sequenceNumber, command))
+        } finally {
+            pendingCommandResponses.remove(sequenceNumber)
             commandResponses.remove(sequenceNumber)
-            return responseBytes
-        } else {
-            throw NoSuchElementException()
         }
     }
 
-    fun getMessageResponse(sequenceNumber: Int): String {
-        logger.debug("Getting message response for $sequenceNumber.")
-        if (messageResponses.containsKey(sequenceNumber)) {
-            val message = messageResponses[sequenceNumber]
-            messageResponses.remove(sequenceNumber)
-            return message!!
+    private fun awaitCommandResponse(sequenceNumber: Int, requestPacket: ByteArray): ByteArray =
+        try {
+            retryTemplate.execute(
+                RetryCallback<ByteArray, NoSuchElementException> {
+                    sendPacket(requestPacket)
+                    logger.debug("RCON command sent for sequence $sequenceNumber (${requestPacket.size} bytes).")
+                    commandResponses.remove(sequenceNumber)
+                        ?: throw NoSuchElementException("RCON response has not arrived")
+                }
+            )
+        } catch (e: NoSuchElementException) {
+            throw RconUnavailableException("RCON server did not respond", e)
+        }
 
-        } else {
-            throw NoSuchElementException()
+    private fun sendPacket(packet: ByteArray) {
+        try {
+            socket.send(DatagramPacket(packet, packet.size, address, rconProperties.port))
+        } catch (e: IOException) {
+            throw RconUnavailableException("Could not send RCON packet", e)
         }
     }
 
-    fun getLoginResponse(): ByteArray {
-        logger.debug("Getting login response.")
-        if (loginCommandResponse.isNotEmpty()) {
-            val response = loginCommandResponse
-            loginCommandResponse = byteArrayOf()
-            return response
-        } else {
-            throw NoSuchElementException()
-        }
-    }
-
-
-    enum class ResponseType {
-        MESSAGE,
-        COMMAND
+    companion object {
+        private const val SOCKET_TIMEOUT_MILLIS = 200
+        private const val MAX_PACKET_LENGTH = 65_507
+        private const val SEQUENCE_NUMBER_MASK = 0x0F
+        private const val LOGIN_SUCCESS = 1
+        private val PLAYER_COUNT_REGEX = "^\\((\\d+)".toRegex(RegexOption.MULTILINE)
     }
 }
